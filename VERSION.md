@@ -1,5 +1,12 @@
 # Dofus Retro Optimizer - Version History
 
+## v1.14.1 (2026-11-27)
+- Damage searches are 3 to 5 times faster with the same builds: on a laptop, a level 100 Iop in Force goes from 5 s to 1 s, and from 21 s to 4 s with "Et maximiser la Sagesse". Checked on 51 random searches against v1.14.0: same PA, damage and Sagesse for every build, slowest search 4.6 s (was 24.7 s)
+- Where the time went: the solver's cut generation, preprocessing and feasibility pump cost several times what they saved on these models. They are off; the search is as exact without them
+- With Sagesse, each PA total takes 3 solves instead of 4: the most-Sagesse build is already the one with the most damage at that Sagesse
+- The filter that drops beaten items before a solve works out each item's values once, not once per comparison
+- The gear and the spells are still chosen in one solve. Taking the damage out of the solve was measured too: a stat-only solve takes 0.12 s against 0.28 s, so at best twice faster again, and a build would no longer be sure to have the most damage
+
 ## v1.14.0 (2026-11-13)
 - Every damage search now gives one build per PA total worth stopping at, from the most PA down, since PA are the costly part: you see what each PA less costs in damage. A build is only shown if no other does as much damage on as few PA
 - With "Et maximiser la Sagesse", each PA total gets its most damage, its most Sagesse and one build in between (it was 5 builds over all PA totals)

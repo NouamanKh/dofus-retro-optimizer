@@ -88,14 +88,14 @@ def optimize_per_pa(catalog, element, level, total_pa, total_pm, exo_pa=0, exo_p
 
 
 def _tradeoffs(solve, count, **limits):
-    builds = [solve(weights=(1, TIE_BREAK), **limits)]
-    if not builds[0]:
+    most_damage = solve(weights=(1, TIE_BREAK), **limits)
+    if not most_damage:
         return []
-    low = builds[0]['totalStats']['sagesse']
-    most_sagesse = solve(weights=(TIE_BREAK, 1), **limits)
-    high = most_sagesse['totalStats']['sagesse'] if most_sagesse else low
+    # Damage settles its ties, so the most Sagesse is also the most damage at that Sagesse
+    builds = [most_damage, solve(weights=(TIE_BREAK, 1), **limits) or most_damage]
+    low, high = (b['totalStats']['sagesse'] for b in builds)
     if high > low:
-        steps = [solve(weights=(1, TIE_BREAK), sagesse_min=low + (high - low) * step / (count - 1), **limits) for step in range(1, count)]
+        steps = [solve(weights=(1, TIE_BREAK), sagesse_min=low + (high - low) * step / (count - 1), **limits) for step in range(1, count - 1)]
         builds += [b for b in steps if b]
     # Highest Sagesse first: a build only stays if it does more damage than every build with more Sagesse
     kept = []
@@ -163,11 +163,14 @@ def _without_dominated(items, value):
     Set pieces stay on both sides, as wearing one can change a set bonus.
     Items with requirements can be dropped but never drop another, as a build may not get to wear them.
     """
+    # Worked out once per item: comparing every pair on fresh values was a third of a solve's time
+    values = {item['id']: value(item) for item in items}
+
     def beaten(item):
-        return sum(all(a >= b for a, b in zip(value(rival), value(item))) for rival in kept.get(item['type'], ())) >= SLOT_LIMITS[item['type']]
+        return sum(all(a >= b for a, b in zip(values[rival['id']], values[item['id']])) for rival in kept.get(item['type'], ())) >= SLOT_LIMITS[item['type']]
 
     kept = {}
-    for item in sorted((i for i in items if not i.get('set') and not _requirements(i)), key=value, reverse=True):
+    for item in sorted((i for i in items if not i.get('set') and not _requirements(i)), key=lambda i: values[i['id']], reverse=True):
         if not beaten(item):
             kept.setdefault(item['type'], []).append(item)
     return ([i for i in items if i.get('set') or (_requirements(i) and not beaten(i))]
@@ -310,8 +313,9 @@ def _solve(element, catalog, level, gear_pa, gear_pm, excluded_ids, own=None, ro
             model += (own.get(stat, 0) + totals[stat] - _stat(item, stat) * x[iid]
                       >= req['value'] + 1 - BIG * (1 - x[iid])), f"req_{n}_{iid}"
 
+    # CBC's cuts, preprocessing and feasibility pump cost several times what they save on these models: the answer is as exact without them
     # Solver output — set msg=0 to suppress
-    model.solve(pulp.PULP_CBC_CMD(msg=1))
+    model.solve(pulp.PULP_CBC_CMD(msg=1, options=['cuts off', 'preprocess off', 'feas off']))
 
     status = pulp.LpStatus[model.status]
     print(f"\n[MILP] Status: {status} | Element: {element} | Level: ≤{level} | PA: {gear_pa} | PM: {gear_pm}")

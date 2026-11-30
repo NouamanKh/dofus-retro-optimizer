@@ -1,5 +1,15 @@
 # Dofus Retro Optimizer - Version History
 
+## v1.15.0 (2026-11-30)
+- A stat search now lists every build that ties for the best, not the one the solver happened to reach first. Each build after the first says which items differ from it. At level 100 with 8 PA and 4 PM, Force has 15 builds at 490 and Sagesse at least 20 at 335
+- Up to 20 builds are listed: a few slots with a few equal items already make dozens (at least 64 for Vitalité at level 200), and each costs a solve. At 20 the page says there may be more
+- A build never wears an item that adds nothing to the stat, and is not listed again with one more item on. Two copies of an item (same name and type) count as one build
+- Cost: a stat search takes 0.3 to 5 s on a laptop instead of 0.1 to 0.4 s
+- Damage searches are unchanged and still show one build where several tie: listing them was measured at about 10 times the search time (Iop Force level 199 with Sagesse: 2.7 s to 46 s)
+- The filter that drops beaten items before a solve keeps items with the same values, as each makes a build that ties. Damage searches give the same PA and damage as v1.14.1 in the same time
+- If the solver crashes without preprocessing, the solve is retried with it: CBC 2.10.3 did on one model during this work
+- API: POST /api/optimize without spellClass can return several builds
+
 ## v1.14.1 (2026-11-27)
 - Damage searches are 3 to 5 times faster with the same builds: on a laptop, a level 100 Iop in Force goes from 5 s to 1 s, and from 21 s to 4 s with "Et maximiser la Sagesse". Checked on 51 random searches against v1.14.0: same PA, damage and Sagesse for every build, slowest search 4.6 s (was 24.7 s)
 - Where the time went: the solver's cut generation, preprocessing and feasibility pump cost several times what they saved on these models. They are off; the search is as exact without them

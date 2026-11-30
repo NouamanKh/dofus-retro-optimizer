@@ -12,6 +12,7 @@ const ELEMENT_NAMES = {
 const ALL_ELEMENTS = ['vitalite', 'sagesse', 'force', 'intelligence', 'chance', 'agilite', 'prospection'];
 const DAMAGE_ELEMENTS = ['force', 'intelligence', 'chance', 'agilite'];
 const API_URL = 'https://dofus-retro-optimizer.onrender.com';
+const TIES_MAX = 20; // The most tied builds a stat search returns: TIES_MAX in optimizer.py
 
 let selectedElement = null;
 let excludedItems = []; // [{ id, name }], kept across searches until the player puts them back
@@ -289,7 +290,11 @@ function displayResults(results, withSagesse) {
 
     const isTradeoff = !!withSagesse;
     const perPA = !!results[0].roundDamage;
-    resultsCount.textContent = !perPA ? 'Solution optimale (MILP)'
+    // A stat search returns every build that ties for the best, up to TIES_MAX
+    const firstNames = new Set(results[0].items.map(item => item.name));
+    resultsCount.textContent = !perPA
+        ? (results.length === 1 ? 'Solution optimale (MILP)'
+            : `${results.length} solutions optimales à égalité${results.length >= TIES_MAX ? ', et peut-être d\'autres' : ''} : même ${ELEMENT_NAMES[selectedElement]}, à vous de choisir`)
         : `${results.length} combinaison${results.length > 1 ? 's' : ''}, du plus au moins de PA${isTradeoff ? ', et pour chaque total de PA du plus de dommages au plus de Sagesse' : ''}`;
     resultsList.innerHTML = '';
 
@@ -341,7 +346,7 @@ function displayResults(results, withSagesse) {
                 <div class="result-summary-grid">${summaryHtml}</div>
                 ${results.length > 1 ? `
                     <details class="result-items"${i === 0 ? ' open' : ''}>
-                        <summary>Voir les ${r.items.length} équipements</summary>
+                        <summary>Voir les ${r.items.length} équipements${!perPA && i > 0 ? ` — par rapport à la première : ${r.items.filter(item => !firstNames.has(item.name)).map(item => item.name).join(', ')}` : ''}</summary>
                         ${itemsHtml}
                     </details>` : itemsHtml}
             </article>`;

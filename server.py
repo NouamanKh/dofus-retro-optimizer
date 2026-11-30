@@ -9,7 +9,7 @@ from flask_cors import CORS
 import os
 
 from catalog import ALL_ELEMENTS, DAMAGE_ELEMENTS, class_spells, load as load_catalog, load_spells
-from optimizer import optimize, optimize_per_pa
+from optimizer import optimize_per_pa, optimize_ties
 
 app = Flask(__name__)
 CORS(app)
@@ -52,8 +52,7 @@ def api_optimize():
     if spells:
         return jsonify(optimize_per_pa(CATALOG, element, level, total_pa, total_pm, exo_pa, exo_pm, set(excluded_ids), spells, with_sagesse))
 
-    build = optimize(CATALOG, element, level, total_pa, total_pm, exo_pa, exo_pm, set(excluded_ids))
-    return jsonify([build] if build else [])
+    return jsonify(optimize_ties(CATALOG, element, level, total_pa, total_pm, exo_pa, exo_pm, set(excluded_ids)))
 
 
 @app.route('/api/health', methods=['GET'])

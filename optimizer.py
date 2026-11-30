@@ -21,6 +21,11 @@ REQUIRED_STAT = {
     'Chance >': 'chance', 'Agilité >': 'agilite', 'PM >': 'pm'
 }
 BIG = 10_000  # More than any stat total or required value (highest in the data: 1200)
+# The most tied builds a search lists: each costs a solve, and a few slots with a few equal items already make dozens of builds
+TIES_MAX = 20
+# What an item costs when ties are listed, so a build never wears one that adds nothing.
+# A full build costs 0.001, under any real gap in a target, and one item costs more than the solver's 1e-5 tolerance
+ITEM_COST = 1e-4
 
 
 def base_pa(level):
@@ -55,7 +60,13 @@ def optimize(catalog, element, level, total_pa, total_pm, exo_pa=0, exo_pm=0, ex
     With spells, maximises the average estimated damage in `element` of the best round the build can cast:
     any mix of the spells that its PA pay for. A spell is {'damageMin', 'damageMax', 'pa', 'castsMax'}, castsMax being per round.
     """
-    return _search(catalog, element, level, total_pa, total_pm, exo_pa, exo_pm, excluded_ids, spells)()
+    return next(iter(_search(catalog, element, level, total_pa, total_pm, exo_pa, exo_pm, excluded_ids, spells)()), None)
+
+
+def optimize_ties(catalog, element, level, total_pa, total_pm, exo_pa=0, exo_pm=0, excluded_ids=()):
+    """Up to TIES_MAX Builds with as much of `element` as the best one (see optimize). None wears an item it could drop,
+    and none is another with more items on."""
+    return _search(catalog, element, level, total_pa, total_pm, exo_pa, exo_pm, excluded_ids, ())(ties=TIES_MAX)
 
 
 def optimize_tradeoffs(catalog, element, level, total_pa, total_pm, exo_pa=0, exo_pm=0, excluded_ids=(), spells=(), count=5):
@@ -72,7 +83,7 @@ def optimize_per_pa(catalog, element, level, total_pa, total_pm, exo_pa=0, exo_p
     solve = _search(catalog, element, level, total_pa, total_pm, exo_pa, exo_pm, excluded_ids, spells)
     builds, pa_max = [], None
     while True:
-        found = _tradeoffs(solve, 3, pa_max=pa_max) if tradeoffs else [b for b in [solve(pa_max=pa_max)] if b]
+        found = _tradeoffs(solve, 3, pa_max=pa_max) if tradeoffs else solve(pa_max=pa_max)
         if not found:
             break
         builds += found
@@ -88,14 +99,17 @@ def optimize_per_pa(catalog, element, level, total_pa, total_pm, exo_pa=0, exo_p
 
 
 def _tradeoffs(solve, count, **limits):
-    most_damage = solve(weights=(1, TIE_BREAK), **limits)
+    def best(**goal):
+        return next(iter(solve(**goal, **limits)), None)
+
+    most_damage = best(weights=(1, TIE_BREAK))
     if not most_damage:
         return []
     # Damage settles its ties, so the most Sagesse is also the most damage at that Sagesse
-    builds = [most_damage, solve(weights=(TIE_BREAK, 1), **limits) or most_damage]
+    builds = [most_damage, best(weights=(TIE_BREAK, 1)) or most_damage]
     low, high = (b['totalStats']['sagesse'] for b in builds)
     if high > low:
-        steps = [solve(weights=(1, TIE_BREAK), sagesse_min=low + (high - low) * step / (count - 1), **limits) for step in range(1, count - 1)]
+        steps = [best(weights=(1, TIE_BREAK), sagesse_min=low + (high - low) * step / (count - 1)) for step in range(1, count - 1)]
         builds += [b for b in steps if b]
     # Highest Sagesse first: a build only stays if it does more damage than every build with more Sagesse
     kept = []
@@ -106,7 +120,7 @@ def _tradeoffs(solve, count, **limits):
 
 
 def _search(catalog, element, level, total_pa, total_pm, exo_pa, exo_pm, excluded_ids, spells):
-    """Returns solve(pa_max=None, **goal), the best Build for that goal on at most pa_max PA, or None."""
+    """Returns solve(pa_max=None, **goal), the best Builds for that goal on at most pa_max PA: one, or with `ties` those that tie; none if none can."""
     extra_pa = base_pa(level) + exo_pa
     extra_pm = BASE_PM + exo_pm
     limits = (catalog, level, max(0, total_pa - extra_pa), max(0, total_pm - extra_pm), excluded_ids, {'pa': extra_pa, 'pm': extra_pm})
@@ -114,17 +128,17 @@ def _search(catalog, element, level, total_pa, total_pm, exo_pa, exo_pm, exclude
     if spells:
         # The most PA a build can have bounds the rounds to look at
         most_pa = _solve('pa', *limits)
-        rounds = most_pa and _rounds(spells, extra_pa + _gear_total(catalog, most_pa[0], 'pa'))
+        rounds = most_pa and _rounds(spells, extra_pa + _gear_total(catalog, most_pa[0][0], 'pa'))
         if not rounds:
-            return lambda **goal: None
+            return lambda **goal: []
 
     def solve(pa_max=None, **goal):
         castable = rounds if pa_max is None else [r for r in rounds if r[0] <= pa_max]
         if rounds and not castable:
-            return None
+            return []
         found = _solve(element, *limits, castable, None if pa_max is None else pa_max - extra_pa, **goal)
         # No gear is no build, even when the bare character can cast
-        return _build(catalog, *found, element, extra_pa, extra_pm, spells) if found and found[0] else None
+        return [_build(catalog, *tied, element, extra_pa, extra_pm, spells) for tied in found if tied[0]]
 
     return solve
 
@@ -157,8 +171,12 @@ def _rounds(spells, pa_max):
     return [r for r in rounds if not any(o != r and o[0] <= r[0] and o[1] >= r[1] and o[2] >= r[2] for o in rounds)]
 
 
-def _without_dominated(items, value):
-    """Drops items a build never needs: set-less ones whose slot's places can be filled with free items at least as good on every value.
+def _without_dominated(items, value, scored=None):
+    """Drops items a build never needs: set-less ones whose slot's places can be filled with free items at least as good on every value and better on one.
+
+    Items with the same values all stay: each makes a build that ties with the others'.
+    A search that lists ties gives `scored`, how many of the first values it maximises: the better value must be one of those,
+    as an item as good on them makes a build that ties, whatever its other values.
 
     Set pieces stay on both sides, as wearing one can change a set bonus.
     Items with requirements can be dropped but never drop another, as a build may not get to wear them.
@@ -167,7 +185,9 @@ def _without_dominated(items, value):
     values = {item['id']: value(item) for item in items}
 
     def beaten(item):
-        return sum(all(a >= b for a, b in zip(values[rival['id']], values[item['id']])) for rival in kept.get(item['type'], ())) >= SLOT_LIMITS[item['type']]
+        mine = values[item['id']]
+        return sum(values[rival['id']][:scored] != mine[:scored] and all(a >= b for a, b in zip(values[rival['id']], mine))
+                   for rival in kept.get(item['type'], ())) >= SLOT_LIMITS[item['type']]
 
     kept = {}
     for item in sorted((i for i in items if not i.get('set') and not _requirements(i)), key=lambda i: values[i['id']], reverse=True):
@@ -177,8 +197,12 @@ def _without_dominated(items, value):
             + [i for better in kept.values() for i in better])
 
 
-def _solve(element, catalog, level, gear_pa, gear_pm, excluded_ids, own=None, rounds=(), gear_pa_max=None, weights=(1, 0), sagesse_min=None):
-    """Solve the MILP and return the optimal (selected item dicts, casts of each spell), or None if infeasible.
+def _solve(element, catalog, level, gear_pa, gear_pm, excluded_ids, own=None, rounds=(), gear_pa_max=None, weights=(1, 0), sagesse_min=None, ties=1):
+    """Solve the MILP and return the optimal (selected item dicts, casts of each spell) in a list, empty if infeasible.
+
+    With `ties` over 1, up to that many builds that reach the same target, the fewest items first. None holds all of another:
+    an item that adds nothing is never worn, and a build is not listed again with one more item on.
+    shortcut: ties need weights (1, 0), an item's cost would outweigh the Sagesse tie-break; give the tie-break more room if a Sagesse search is to list them
 
     Maximises weights[0] x the target + weights[1] x Sagesse, with at least sagesse_min Sagesse and at most gear_pa_max PA from gear.
     The target is the element's score, or with rounds (see _rounds) the average damage of the best of them.
@@ -208,14 +232,15 @@ def _solve(element, catalog, level, gear_pa, gear_pm, excluded_ids, own=None, ro
     # A stat a kept item requires is worth having, so it keeps more items: repeat until no new stat is required
     required = []
     while True:
-        kept = _without_dominated(candidates, value)
+        # The target is the first of an item's values, or with rounds the first two
+        kept = _without_dominated(candidates, value, (2 if rounds else 1) if ties > 1 else None)
         missing = {REQUIRED_STAT[req['type']] for item in kept for req in _requirements(item)} - set(required)
         if not missing:
             break
         required += sorted(missing)
     valid_items = {item['id']: item for item in kept}
     if not valid_items:
-        return None
+        return []
 
     model = pulp.LpProblem(f"Maximize_{element}", pulp.LpMaximize)
 
@@ -282,7 +307,7 @@ def _solve(element, catalog, level, gear_pa, gear_pm, excluded_ids, own=None, ro
     else:
         target = total(element) + (total('chance') / 10 if element == 'prospection' else 0)
     sagesse = total('sagesse')
-    model += weights[0] * target + weights[1] * sagesse
+    model += weights[0] * target + weights[1] * sagesse - (ITEM_COST * pulp.lpSum(x.values()) if ties > 1 else 0)
     if sagesse_min is not None:
         model += sagesse >= sagesse_min, "sagesse_min"
 
@@ -313,19 +338,35 @@ def _solve(element, catalog, level, gear_pa, gear_pm, excluded_ids, own=None, ro
             model += (own.get(stat, 0) + totals[stat] - _stat(item, stat) * x[iid]
                       >= req['value'] + 1 - BIG * (1 - x[iid])), f"req_{n}_{iid}"
 
-    # CBC's cuts, preprocessing and feasibility pump cost several times what they save on these models: the answer is as exact without them
-    # Solver output — set msg=0 to suppress
-    model.solve(pulp.PULP_CBC_CMD(msg=1, options=['cuts off', 'preprocess off', 'feas off']))
+    def solved():
+        # CBC's cuts, preprocessing and feasibility pump cost several times what they save on these models: the answer is as exact without them
+        # Solver output — set msg=0 to suppress
+        try:
+            model.solve(pulp.PULP_CBC_CMD(msg=1, options=['cuts off', 'preprocess off', 'feas off']))
+        except pulp.PulpSolverError:
+            # CBC 2.10.3 can crash without preprocessing once no build is left (seen on a damage model with every tie ruled out)
+            model.solve(pulp.PULP_CBC_CMD(msg=1, options=['cuts off', 'feas off']))
+        status = pulp.LpStatus[model.status]
+        print(f"\n[MILP] Status: {status} | Element: {element} | Level: ≤{level} | PA: {gear_pa} | PM: {gear_pm}")
+        return status == 'Optimal'
 
-    status = pulp.LpStatus[model.status]
-    print(f"\n[MILP] Status: {status} | Element: {element} | Level: ≤{level} | PA: {gear_pa} | PM: {gear_pm}")
-
-    if status != 'Optimal':
-        return None
-
-    selected = [valid_items[iid] for iid, var in x.items() if var.value() and var.value() > 0.5]
-    print(f"[MILP] {len(selected)} items | {element}: {pulp.value(target)} | {[i['name'] for i in selected]}")
-    return selected, next((counts for (*_, counts), c in zip(rounds, chosen) if c.value() > 0.5), ())
+    found, best = [], None
+    while len(found) < ties and solved():
+        selected = [valid_items[iid] for iid, var in x.items() if var.value() and var.value() > 0.5]
+        reached = pulp.value(target)
+        print(f"[MILP] {len(selected)} items | {element}: {reached} | {[i['name'] for i in selected]}")
+        # Each solve gives the best build left, so the first that reaches less ends the ties
+        best = reached if best is None else best
+        if reached < best - ITEM_COST:
+            break
+        found.append((selected, next((counts for (*_, counts), c in zip(rounds, chosen) if c.value() > 0.5), ())))
+        if not selected:
+            break  # Every build holds the empty one
+        # The next build can't hold all of this one. Same name and type is one item to the player, so a copy doesn't make another build
+        names = {(item['name'], item['type']) for item in selected}
+        model += (pulp.lpSum(x[iid] for iid, item in valid_items.items() if (item['name'], item['type']) in names) <= len(selected) - 1,
+                  f"found_{len(found)}")
+    return found
 
 
 def _build(catalog, selected, casts, element, extra_pa, extra_pm, spells):

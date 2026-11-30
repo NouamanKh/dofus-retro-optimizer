@@ -1,10 +1,13 @@
 import itertools
 import random
 import unittest
+from unittest import mock
+
+import pulp
 
 import catalog
 from catalog import ALL_ELEMENTS, Catalog
-from optimizer import _without_dominated, optimize, optimize_per_pa, optimize_tradeoffs
+from optimizer import TIES_MAX, _gear_total, _without_dominated, optimize, optimize_per_pa, optimize_ties, optimize_tradeoffs
 
 
 def item(id, type, level=1, set=None, pa=0, pm=0, **elements):
@@ -127,6 +130,80 @@ class OptimizeTest(unittest.TestCase):
     def test_excluding_only_way_to_reach_pa_gives_no_build(self):
         cat = Catalog([item('X', 'hat', pa=1, vitalite=5), item('Y', 'hat', vitalite=50)], [])
         self.assertIsNone(optimize(cat, 'vitalite', level=50, total_pa=7, total_pm=3, excluded_ids={'X'}))
+
+
+class TiesTest(unittest.TestCase):
+    def ties(self, items, sets=(), **args):
+        builds = optimize_ties(Catalog(list(items), list(sets)), 'vitalite', **{'level': 50, 'total_pa': 6, 'total_pm': 3, **args})
+        return sorted(sorted(i['id'] for i in b['items']) for b in builds)
+
+    def test_every_build_that_ties_is_listed(self):
+        items = [item('H1', 'hat', vitalite=10), item('H2', 'hat', vitalite=10), item('H3', 'hat', vitalite=9), item('B', 'boots', vitalite=5)]
+        self.assertEqual(self.ties(items), [['B', 'H1'], ['B', 'H2']])
+
+    def test_no_tie_gives_one_build(self):
+        self.assertEqual(self.ties([item('H1', 'hat', vitalite=10), item('H2', 'hat', vitalite=9)]), [['H1']])
+
+    def test_an_item_that_adds_nothing_is_not_worn(self):
+        # EMPTY could be worn with either hat: that would be four builds for two choices
+        items = [item('H1', 'hat', vitalite=10), item('H2', 'hat', vitalite=10), item('EMPTY', 'boots', set='S')]
+        self.assertEqual(self.ties(items), [['H1'], ['H2']])
+
+    def test_ties_can_have_different_numbers_of_items(self):
+        pieces = [item('A', 'hat', set='S'), item('B', 'boots', set='S')]
+        sets = [{'name': 'S', 'items': [], 'bonuses': {'2': {'vitalite': 10}}}]
+        self.assertEqual(self.ties([*pieces, item('H', 'hat', vitalite=10)], sets), [['A', 'B'], ['H']])
+
+    def test_a_copy_with_the_same_name_is_not_another_build(self):
+        items = [dict(item('W1', 'weapon', vitalite=10), name='Same'), dict(item('W2', 'weapon', vitalite=10), name='Same')]
+        self.assertEqual(len(self.ties(items)), 1)
+
+    def test_pa_and_exclusions_apply_to_every_tie(self):
+        items = [item('H1', 'hat', vitalite=10), item('H2', 'hat', vitalite=10), item('H3', 'hat', vitalite=10), item('P', 'boots', pa=1)]
+        self.assertEqual(self.ties(items, total_pa=7, excluded_ids={'H3'}), [['H1', 'P'], ['H2', 'P']])
+        self.assertEqual(self.ties(items, total_pa=8), [])
+
+    def test_every_way_to_reach_the_pa_can_be_listed(self):
+        # Once the six pairs are found no build is left: the search ends there
+        pieces = [item(slot, slot, set='S') for slot in ('hat', 'boots', 'belt', 'cloak')]
+        sets = [{'name': 'S', 'items': [], 'bonuses': {'2': {'pa': 1, 'vitalite': 10}, '3': {'pa': 1}}}]
+        self.assertEqual(len(self.ties(pieces, sets, total_pa=7)), 6)
+
+    def test_a_solver_crash_is_retried_with_preprocessing(self):
+        solver = pulp.PULP_CBC_CMD
+
+        def crashing(options=(), **args):
+            if 'preprocess off' in options:
+                raise pulp.PulpSolverError('crash')
+            return solver(options=options, **args)
+
+        with mock.patch('pulp.PULP_CBC_CMD', crashing):
+            self.assertEqual(self.ties([item('H1', 'hat', vitalite=10), item('H2', 'hat', vitalite=10)]), [['H1'], ['H2']])
+
+    def test_at_most_ties_max_builds(self):
+        self.assertEqual(len(self.ties([item(f'H{n}', 'hat', vitalite=10) for n in range(TIES_MAX + 5)])), TIES_MAX)
+
+    def test_against_every_build_of_random_catalogs(self):
+        for seed in range(12):
+            rng = random.Random(seed)
+            # Few values, so that builds tie
+            items = [item(f'{slot}{n}', slot, set=rng.choice([None, None, 'S', 'T']), pa=rng.choice([0, 0, 1]), vitalite=rng.choice([0, 10, 20]))
+                     for slot, count in [('hat', 3), ('ring', 4), ('boots', 2)] for n in range(count)]
+            sets = [{'name': name, 'items': [], 'bonuses': {'2': {'vitalite': rng.choice([-10, 0, 10]), 'pa': rng.choice([0, 1])}}} for name in ('S', 'T')]
+            cat = Catalog(items, sets)
+            of_type = lambda slot: [i for i in items if i['type'] == slot]
+            choices = [[(), *((i,) for i in of_type('hat'))],
+                       [pair for n in range(3) for pair in itertools.combinations(of_type('ring'), n)],
+                       [(), *((i,) for i in of_type('boots'))]]
+            # Every build with the PA asked for, worked out without the optimizer
+            legal = [worn for worn in ([i for part in parts for i in part] for parts in itertools.product(*choices)) if _gear_total(cat, worn, 'pa') >= 1]
+            most = max((_gear_total(cat, worn, 'vitalite') for worn in legal), default=None)
+            best = [frozenset(i['id'] for i in worn) for worn in legal if _gear_total(cat, worn, 'vitalite') == most]
+            expected = sorted(sorted(ids) for ids in best if not any(other < ids for other in best))
+            found = self.ties(items, sets, total_pa=7)
+            self.assertEqual(len(found), min(len(expected), TIES_MAX), seed)
+            for build in found:
+                self.assertIn(build, expected, seed)
 
 
 def needs(it, *requirements):
@@ -557,8 +634,10 @@ class WithoutDominatedTest(unittest.TestCase):
         self.assertEqual(self.kept(item('A', 'hat', force=9), item('B', 'hat', force=5)), ['A'])
         self.assertEqual(self.kept(item('A', 'ring', force=9), item('B', 'ring', force=5), item('C', 'ring', force=2)), ['A', 'B'])
 
-    def test_keeps_one_of_identical_items_per_place_in_the_slot(self):
-        self.assertEqual(len(self.kept(item('A', 'ring', force=9), item('B', 'ring', force=9), item('C', 'ring', force=9))), 2)
+    def test_keeps_items_with_the_same_values(self):
+        # Each makes a build that ties with the others'
+        self.assertEqual(self.kept(item('A', 'ring', force=9), item('B', 'ring', force=9), item('C', 'ring', force=9)), ['A', 'B', 'C'])
+        self.assertEqual(self.kept(item('A', 'hat', force=9), item('B', 'hat', force=9), item('C', 'hat', force=5)), ['A', 'B'])
 
     def test_keeps_items_better_on_something_else(self):
         value = lambda i: (i['elements']['force'], i['pa'])
@@ -568,7 +647,7 @@ class WithoutDominatedTest(unittest.TestCase):
     def test_items_with_requirements_never_drop_another(self):
         sword = needs(item('SWORD', 'weapon', force=50), ('Agilité >', 10))
         self.assertEqual(self.kept(sword, item('STICK', 'weapon', force=10)), ['STICK', 'SWORD'])
-        self.assertEqual(self.kept(sword, item('AXE', 'weapon', force=50)), ['AXE'])
+        self.assertEqual(self.kept(sword, item('AXE', 'weapon', force=51)), ['AXE'])
 
     def test_set_pieces_never_compete(self):
         # Wearing a set piece can change a bonus, so neither side of the comparison can be one
@@ -625,6 +704,15 @@ class AdapterTest(unittest.TestCase):
         self.assertIsInstance(data, list)
         if data:
             self.assertGreaterEqual(data[0]['totalPA'], 6)
+
+    def test_stat_search_returns_the_builds_that_tie(self):
+        body = {'element': 'force', 'level': 100, 'totalPA': 8, 'totalPM': 4}
+        builds = self.client.post('/api/optimize', json=body).get_json()
+        self.assertGreater(len(builds), 1)
+        self.assertEqual(len({b['totalElement'] for b in builds}), 1)
+        self.assertEqual(len({tuple(sorted(i['name'] for i in b['items'])) for b in builds}), len(builds))
+        for build in builds:
+            self.assertTrue(build['totalPA'] >= 8 and build['totalPM'] >= 4)
 
     def test_bad_element_is_400(self):
         resp = self.client.post('/api/optimize', json={'element': 'nope'})
